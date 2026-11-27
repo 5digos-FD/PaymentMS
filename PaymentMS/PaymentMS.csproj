@@ -6,7 +6,7 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<NoWarn>1591</NoWarn>
-		<UserSecretsId></UserSecretsId>
+		<UserSecretsId>a5bbfe93-d656-4aba-8827-b3b6ef9d6e80</UserSecretsId>
 	</PropertyGroup>
 
 	<ItemGroup>

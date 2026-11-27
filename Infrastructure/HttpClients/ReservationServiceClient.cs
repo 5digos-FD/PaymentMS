@@ -41,7 +41,12 @@ namespace Infrastructure.HttpClients
         public async Task ConfirmPayment(Guid reservationId, PaymentConfirmationRequest request) 
         {
             //realizo un post para avisarle que se procesó el pago;
-            var response = await _httpClient.PostAsJsonAsync($"api/reservations/{reservationId}/payment", request);
+            var response = await _httpClient.PostAsJsonAsync($"api/v1/reservations/{reservationId}/payment", request);
+            if (!response.IsSuccessStatusCode)
+            {
+                Console.WriteLine("El error es: " + response.StatusCode); 
+            }
+                
             response.EnsureSuccessStatusCode();
         }
 
