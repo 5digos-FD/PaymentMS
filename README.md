@@ -1,153 +1,194 @@
-
-# Descripción del flujo completo del pago de la reserva:
+# Descripción del flujo completo del pago de la reserva
 
 ## Contexto general
 
-Este microservicio (MS) permite realizar el pago a través de Mercado Pago de reservas consumidas del MS Reservation, incluyendo el cálculo de recargos por devolución de auto tardía. Se integra un microservicio de reservas con un microservicio de pagos, utilizando llamadas HTTP entre ellos y la API de Mercado Pago CheckoutPro para la gestión 'real' del pago.
+Este microservicio (MS) permite realizar el pago a través de Mercado Pago de reservas consumidas del MS Reservation, incluyendo el cálculo de recargos por devolución de auto tardía.
 
-1. Creación de la preferencia de pago (CheckoutPro de Mercado Pago):
+Se integra un microservicio de reservas con un microservicio de pagos mediante llamadas HTTP entre ellos y la API de Mercado Pago Checkout Pro para gestionar el pago.
 
-Cuando se obtiene una reserva, el MS de pagos la consume desde el MS de reservas, y debe generar un link de pago en Mercado Pago.
-Por lo que el servicio MercadoPagoService crea una preferencia con los datos del pago:
-	
-	- Título y monto base.
-	- Una propiedad ExternalReference serializada en JSON que contiene:
-	- PaymentId (identificador local del pago).
-	- LateFee (posible recargo por devolución tardía).
-	- URLs de retorno (BackUrls) que Mercado Pago usará para notificar el estado del pago (éxito, fallo o pendiente).
+### 1. Creación de la preferencia de pago (Checkout Pro de Mercado Pago)
 
-Y el Mercado Pago devuelve una URL para redirigir al usuario al checkout, pudiendo ingresar al link con una cuenta de MP de prueba para poder simular el pago.
+Cuando se obtiene una reserva, el MS de pagos la consume desde el MS de reservas y genera un link de pago en Mercado Pago.
 
--------------
+Para ello, `MercadoPagoService` crea una preferencia con los siguientes datos:
 
-2. Cálculo del monto total y recargos:
+- Título y monto base.
+- Una propiedad `ExternalReference` serializada en JSON que contiene:
+  - `PaymentId`: identificador local del pago.
+  - `LateFee`: posible recargo por devolución tardía.
+- URLs de retorno (`BackUrls`) que Mercado Pago utiliza para redireccionar al usuario según el estado del pago.
 
-El PaymentCalculationService recibe un resumen de la reserva (ReservationSummaryResponse) y en base a ese Response, se calcula el monto total a pagar con base en:
+Mercado Pago devuelve una URL (`checkoutUrl`) para redirigir al usuario al Checkout Pro, donde podrá realizar el pago utilizando una cuenta de comprador de prueba.
 
-	La tarifa por hora (HourlyRateSnapshot).
-	El tiempo real de uso, considerando si la devolución fue tardía (ActualReturnTime).
+### 2. Cálculo del monto total y recargos
 
-Devuelviendo dos valores:
+`PaymentCalculationService` recibe un resumen de la reserva (`ReservationSummaryResponse`) y calcula el monto total a pagar considerando:
 
-	TotalAmount: total calculado.
-	LateFee: recargo si hubo devolución fuera de horario (devolución tardía).
+- La tarifa por hora (`HourlyRateSnapshot`).
+- El tiempo real de uso, considerando si la devolución fue tardía (`ActualReturnTime`).
+- El posible recargo por devolución tardía.
 
--------------
+Devuelve dos valores:
 
-3. Confirmación del pago:
-Cuando Mercado Pago notifica un cambio en el estado del pago (por ejemplo, que el pago fue aprobado), ejecuta una llamada HTTP (BackUrl) a la API interna en el endpoint (/api/payment/pago-exitoso), llamando internamente al método VerifyPayment que:
+- `TotalAmount`: monto total calculado.
+- `LateFee`: recargo aplicado por devolución tardía, si corresponde.
 
-	-Consulta a Mercado Pago el estado actual del pago usando el paymentId.
-	-Deserializa el campo ExternalReference para obtener el PaymentId local y el LateFee.
-	-Obtiene la información del pago almacenado en la base de datos local.
-	-Si el pago no está previamente procesado (no está aprobado ni rechazado), actualiza su estado según el estado actual de Mercado Pago (approved, rejected, cancelled).
+### 3. Verificación y confirmación del pago
 
-	En caso de aprobación:
+Cuando el usuario realiza el pago, Mercado Pago lo redirige a la URL de retorno configurada:
 
-		Actualiza el estado del pago a "Aprobado".
-		Notifica al microservicio de reservas que el pago fue confirmado, enviando detalles como el monto total, recargo por demora, pasarela de pago e ID de transacción (PaymentConfirmationRequest).
-		El microservicio de reservas actualiza internamente el estado de la reserva (siendo fuera de este MS de pagos)
+`GET /api/Payment/pago-exitoso`
 
--------------
+Este endpoint redirige al frontend (`payment-success.html`), enviando el identificador del pago de Mercado Pago mediante el parámetro `payment_id`.
 
-4. Comunicación entre microservicios:
+La pantalla intermedia `payment-success.html` permite resolver el problema de redirección de Mercado Pago, que abría una nueva pestaña en lugar de regresar a la pestaña original donde se inició el pago.
 
-El microservicio de pagos utiliza el 'ReservationServiceClient' mencionado para comunicarse con el microservicio de reservas.
-Para confirmar un pago, el servicio de pagos hace una llamada HTTP POST a:
+Al cargarse la pantalla, su controlador JavaScript (`PaymentSuccessController`) obtiene el `payment_id` y ejecuta automáticamente:
 
-	POST /api/reservations/{reservationId}/payment		
+`POST /api/Payment/verify/{mercadoPagoPaymentId}`
 
-→ enviando un objeto de tipo 'PaymentConfirmationRequest' con:
-	
-	TotalAmount
-	LateFee
-	PaymentGateway (en este caso, "MercadoPago")
-	TransactionId (de Mercado Pago)
+Este endpoint:
 
--------------
+- Consulta a Mercado Pago el estado actual del pago.
+- Deserializa el campo `ExternalReference` para obtener el `PaymentId` local y el `LateFee`.
+- Obtiene la información del pago almacenado en la base de datos local.
+- Actualiza su estado según el resultado de Mercado Pago (`approved`, `rejected` o `cancelled`).
 
-5. Flujo resumido:
+En caso de aprobación:
 
-- Se consume una reserva desde el MS pagos y se calcula monto + recargos.
-- Se crea preferencia de pago en Mercado Pago con la referencia serializada.
-- Usuario completa el pago en Mercado Pago.
-- Mercado Pago llama al BackUrl:
+- Actualiza el estado del pago a "Aprobado".
+- Notifica al microservicio de reservas que el pago fue confirmado, enviando los detalles correspondientes mediante `PaymentConfirmationRequest`.
+- El microservicio de reservas actualiza internamente el estado de la reserva.
 
-   			/api/payment/pago-exitoso.
-   
-- El endpoint interno verifica el pago consultando la API de Mercado Pago.
-- Actualiza estado local y notifica al microservicio de reservas.
-- El microservicio de reservas recibe la notificación y continua con el flujo.
+Una vez recibida la respuesta del backend, la pantalla muestra los detalles del pago y notifica a la pestaña original mediante `postMessage` y `localStorage`, cuando corresponde.
 
--------------
+Finalmente, comienza una cuenta regresiva de 15 segundos para cerrar la pestaña intermedia o regresar a la sección de actividad de la aplicación.
 
-# CONFIGURACION: 
-# Paso 1: Configuración del Entorno
+### 4. Comunicación entre microservicios
 
-## 1.1 Configurar Access Token de Mercado Pago
+El microservicio de pagos utiliza `ReservationServiceClient` para comunicarse con el microservicio de reservas.
 
-a. **Obtener credenciales de Mercado Pago**:
+Para confirmar un pago, realiza una llamada HTTP POST a:
 
-	- Regístrate o inicia sesión en [Mercado Pago Developers](https://www.mercadopago.com.ar/developers)
-	- Con la sesión iniciada, accedé a 'Tus integraciones'. Allí, haz clic en Crear aplicación y creala siguiendo los pasos.
-	- Ahora creá 2 cuentas de prueba: una de COMPRADOR para pagar y otra de VENDEDOR para recibir el pago.
-  	- Ingresa a la cuenta de Vendedor y creá nuevamente una aplicacion con esa cuenta.
-	- Anda a la sección "Credenciales de producción" para obtener el ACCESS TOKEN.
- 
-  *(a la cuenta de Comprador vas a ingresar cuando tengas que efectur simulaciones de pago)*
-	
-Con el `Access Token` de la cuenta de VENDEDOR:
+`POST /api/reservations/{reservationId}/payment`
 
-b. **Configuralo en appsettings.json**:
-   ```json
-   {
-     "MercadoPago": {
-       "AccessToken": "TEST-0000000000000000-000000-00000000000000000000000000000000-000000000"
-     }
-   }
-   ```
+Enviando un objeto de tipo `PaymentConfirmationRequest` con:
 
-## 1.2 Configurar URLs de Callback y Notificaciones
+- `TotalAmount`
+- `LateFee`
+- `PaymentGateway` (en este caso, "MercadoPago")
+- `TransactionId` (ID de transacción de Mercado Pago)
 
-a. Usar la herramienta - ngrok - para exponer tu localhost, y obtener la url provista por - ngrok - y proceder a setearla en appsettings.json
+### 5. Flujo resumido
 
-b. **Setear la url en appsettings.json**:
-   ```json
-   {
-     "MercadoPago": {
-       "BackUrlBase": "https://url.ngrok-free.app"
-     }
-   }
-  ```
-Así las **URLs de Callback** se van a configurar automáticamente (serán utilizadas por Mercado Pago para redireccionar al usuario):
-   - **Success**: URL a la que el usuario será redirigido después de un pago exitoso
-   - **Failure**: URL a la que el usuario será redirigido después de un pago fallido
-   - **Pending**: URL a la que el usuario será redirigido si el pago está pendiente
+- Se consume una reserva desde el MS de pagos.
+- Se calcula el monto y los posibles recargos.
+- Se crea una preferencia de pago en Mercado Pago.
+- El usuario completa el pago.
+- Mercado Pago redirige al usuario a `/api/Payment/pago-exitoso`.
+- PaymentMS redirige a la pantalla intermedia `payment-success.html`.
+- JavaScript obtiene el identificador de la transacción y ejecuta automáticamente `/api/Payment/verify/{mercadoPagoPaymentId}`.
+- Se actualiza el estado local y, si el pago fue aprobado, se notifica al MS de reservas.
+- Se muestran los detalles del pago y se comunica el resultado a la pestaña original.
+- Finaliza el proceso con la redirección o cierre de la pestaña intermedia.
 
+---
 
-## 1.3: Revisar y configurar los BaseUrl de HttpClient:
+# CONFIGURACIÓN
 
-a. Entrar en appsettings.json, y revisar que el port coincida con la dirección de Reservation.
+## Paso 1: Configuración del entorno
+
+### 1.1 Configurar Access Token de Mercado Pago
+
+**Obtener las credenciales de Mercado Pago:**
+
+1. Ingresar a [Mercado Pago Developers](https://www.mercadopago.com.ar/developers).
+2. Iniciar sesión y acceder a la sección "Tus integraciones".
+3. Crear una aplicación siguiendo los pasos indicados.
+4. Crear dos cuentas de prueba:
+   - Una cuenta de COMPRADOR para realizar los pagos.
+   - Una cuenta de VENDEDOR para recibirlos.
+5. Ingresar a la cuenta de vendedor y crear una aplicación desde esa cuenta.
+6. Obtener el Access Token correspondiente a las credenciales de prueba.
+
+La cuenta de COMPRADOR se utilizará posteriormente para simular los pagos.
+
+**Configurar el Access Token:**
+
+Se recomienda utilizar User Secrets para evitar guardar credenciales sensibles en `appsettings.json`.
+
+Desde la carpeta donde se encuentra `PaymentMS.csproj`, ejecutar:
+
+```powershell
+dotnet user-secrets set "MercadoPago:AccessToken" "TU_ACCESS_TOKEN"
+```
+
+### 1.2 Configurar URLs de Callback y Notificaciones
+
+Utilizar [ngrok](https://ngrok.com/) para exponer el puerto HTTPS de PaymentMS y obtener una URL pública.
+
+Con PaymentMS ejecutándose en `https://localhost:7059`, ejecutar:
+
+```powershell
+ngrok http https://localhost:7059
+```
+
+Copiar la URL HTTPS generada y configurarla mediante User Secrets:
+
+```powershell
+dotnet user-secrets set "MercadoPago:BackUrlBase" "https://TU_URL.ngrok-free.app"
+```
+
+Estas URLs de retorno son utilizadas por Mercado Pago para redireccionar al usuario según el resultado del pago:
+
+- **Success:** pago exitoso.
+- **Failure:** pago fallido.
+- **Pending:** pago pendiente.
+
+**Importante:** las BackUrls permiten redireccionar al usuario, pero no representan una notificación Webhook. Si ngrok genera una URL nueva, actualizar `BackUrlBase` y reiniciar PaymentMS.
+
+### 1.3 Revisar y configurar los BaseUrl de HttpClient
+
+Entrar en `appsettings.json` y verificar que las direcciones coincidan con los puertos de los servicios.
 
 ```json
- "ReservationService": {
-     "BaseUrl": "https://localhost:port"
+{
+  "MercadoPago": {
+    "BaseUrl": "http://127.0.0.1:5500"
+  },
+  "ReservationService": {
+    "BaseUrl": "https://localhost:7055"
+  }
 }
 ```
 
-# Paso 2: Ejecutar el Microservicio MS 
+### 1.4 Ejecutar los microservicios
 
-1. **En Visual Studio**:
+Verificar las siguientes direcciones locales (además de AuthMS y VehicleMS):
 
-		Establece el proyecto PaymentMS como proyecto de inicio
-		Presiona F5 o haz clic en "Iniciar depuración"
+| Servicio | Dirección |
+|---|---|
+| Frontend | `http://127.0.0.1:5500` |
+| PaymentMS | `https://localhost:7059` |
+| ReservationMS | `https://localhost:7055` |
 
+En Visual Studio:
 
--------------
+1. Establecer PaymentMS como proyecto de inicio.
+2. Presionar F5 o hacer clic en "Iniciar depuración".
+3. Mantener el servicio ejecutándose durante las pruebas.
 
-# Prueba completa de flujo:
+---
 
-1° Debe consumir una Reserva del MSReservas pasando el ID de la reserva como parametro en ( GET /api/Payment/reservation/{id}), obteniendo un Response del siguiente estilo :
+# PRUEBA COMPLETA DEL FLUJO
+
+### 1. Obtener una reserva
+
+Consumir una reserva del MS de reservas pasando el ID correspondiente:
+
+`GET /api/Payment/reservation/{id}`
+
+Se obtiene un response del siguiente estilo:
 
 ```json
 {
@@ -162,41 +203,74 @@ a. Entrar en appsettings.json, y revisar que el port coincida con la dirección 
 }
 ```
 
-2°: Usar este response para crear un pago a partir de esa reserva en ( POST /api/Payment/from-reservation) enviando como requestBody al response obtenido en el paso anterior.
-Y se va a obtener de este POST una URL del CheckoutPro de MP, y el PaymentID del pago persistido en la Base de Datos:
+### 2. Crear un pago a partir de la reserva
+
+Utilizar el response obtenido en el paso anterior como `requestBody`:
+
+`POST /api/Payment/from-reservation`
+
+Se obtiene una URL de Checkout Pro de Mercado Pago y el `PaymentId` del pago persistido en la base de datos:
 
 ```json
 {
-  "checkoutUrl": "https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=2286099976-220d6295-1111-1111-1111-44441f079f76",
+  "checkoutUrl": "URL_DEVUELTA_POR_MERCADO_PAGO",
   "paymentId": "9943b049-6180-4b19-bc43-2aa96c514364"
 }
 ```
 
-3°: Se debe ingresar a la CUENTA COMPRADOR DE PRUEBA de MP, para que, con la URL obtenida, se pueda proceder a realizar el pago.
+### 3. Realizar el pago
 
-4°: Con la sesión de la cuenta de comprador, copiar el 'checkoutUrl' y pegarlo en el navegador web, y realizar el pago (simulado).
+Ingresar a la CUENTA COMPRADOR DE PRUEBA de Mercado Pago.
 
-5°: Cuando se realice el pago, pasado 4 segundos se va a redirigir automáticamente hacia:
+Copiar el `checkoutUrl` obtenido en el paso anterior, pegarlo en el navegador y realizar el pago simulado.
 
-	POST /api/Payment/verify/{mercadoPagoPaymentId}
- 
-gracias al endpoint: 
+### 4. Retorno de Mercado Pago
 
-	GET: /api/payment/pago-exitoso
- 
- que redirecciona el URL de Callback de MP. 
+Una vez realizado el pago, Mercado Pago redirige al usuario al endpoint:
 
-6°: Y se va a mostrar en el navegador la información relevante sobre el pago que se realizó.
+`GET /api/Payment/pago-exitoso`
 
-7°: Paralelamente, cuando se ejecuta:
+Este endpoint redirecciona al frontend:
 
-	POST /api/Payment/verify/{mercadoPagoPaymentId} 
- 
- , al efectuarse correctamente el pago, se realiza la notificacion hacia el MS Reservas, enviándole un PaymentConfirmationRequest con la info relevante del pago.
+`payment-success.html?payment_id={mercadoPagoPaymentId}`
 
-8°: Y asi se cierra el flujo sobre el MS Pagos.
+La pantalla intermedia obtiene el identificador de la transacción y comienza automáticamente la verificación del pago.
 
-9°: Adicionalmente se tiene un endpoint con el cual se puede obtener toda la info de un Pago persistido en DB
+### 5. Verificación automática del pago
 
---------------
---------------
+El JavaScript de `payment-success.html` ejecuta:
+
+`POST /api/Payment/verify/{mercadoPagoPaymentId}`
+
+El parámetro `mercadoPagoPaymentId` corresponde al ID del pago asignado por Mercado Pago, no al GUID local obtenido al crear la preferencia.
+
+El backend consulta el estado del pago en Mercado Pago, actualiza el registro local y, si fue aprobado, notifica al MS de reservas.
+
+### 6. Visualización y retorno a la aplicación
+
+Una vez recibida la respuesta del backend, `payment-success.html` muestra información relevante del pago, como:
+
+- ID de transacción de Mercado Pago.
+- Estado del pago.
+- Monto.
+- Mensaje devuelto por el backend, si corresponde.
+
+También notifica a la pestaña original mediante `postMessage` y utiliza `localStorage` como mecanismo complementario.
+
+Finalmente, después de 15 segundos, intenta cerrar la pestaña intermedia o regresar a la sección de actividad de la aplicación.
+
+### 7. Confirmación en el MS de reservas
+
+Cuando se verifica correctamente un pago aprobado, PaymentMS envía un `PaymentConfirmationRequest` al MS de reservas con la información relevante del pago.
+
+ReservationMS recibe la notificación y actualiza el estado de la reserva.
+
+Así finaliza el flujo de confirmación entre ambos microservicios.
+
+### 8. Consultar un pago
+
+Adicionalmente, se dispone de un endpoint para obtener la información de un pago persistido en la base de datos:
+
+`GET /api/Payment/{id}`
+
+El identificador corresponde al ID de la reserva asociada al pago.
